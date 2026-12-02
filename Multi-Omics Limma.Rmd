@@ -1,0 +1,611 @@
+---
+title: "Project1"
+output: html_document
+date: "2026-11-25"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Side Project: Analysing Publically Avaialable Genomics Data
+
+This project analyzes GSE5281, a public gene expression dataset from the Gene Expression Omnibus containing postmortem brain samples from people with Alzheimer's disease. The goal is to demonstrate a statistical workflow for exploratory analysis of high-dimensional expression data.
+
+AI disclosure: I used AI to help me debug code and provide some background information about the dataset and some of the statistical methods
+
+Loading Packages:
+```{r load packages, results='hide', message=FALSE, warning=FALSE}
+library(tidyverse)        # general data cleaning and data visualization package
+library(GEOquery)         # access publically available gene expression data
+library(limma)            # linear models for analysing gene expression data
+library(AnnotationDbi)    # mapIds() for probe-to-gene lookup
+library(glmnet)           # elastic net
+library(pROC)             # ROC and AUC
+library(pheatmap)         # base r package for heatmaps
+library(ggokabeito)       # ggplot package for using the okabeito color scale
+```
+
+## Importing Data:
+
+```{r}
+data <- getGEO("GSE5281", GSEMatrix = TRUE)
+experiment_results <- data[[1]]
+expression_data <- exprs(experiment_results)
+pheno_data <- pData(experiment_results)
+feature_data <- fData(experiment_results)
+```
+
+
+Sanity check for missing values and misaligned columns in expression data.
+
+
+```{r check for missing and misaligned columns}
+sum(is.na(expression_data))
+
+all(colnames(expression_data) == rownames(pheno_data))
+```
+
+## Cleaning Data:
+
+First take a quick look at the data we imported.
+```{r glimpse expression}
+glimpse(expression_data)
+```
+```{r glimpse feature}
+glimpse(feature_data)
+```
+```{r glimpse pheno}
+glimpse(pheno_data)
+```
+
+
+There seems to be a formatting issue in the phenotype dataset. There are 2 versions of the same column, one with a capital letter and the other without. First, I will make sure that these columns are not two separate variables by checking for any rows with values in both.
+
+
+```{r check duplicate columns sex}
+pheno_data$sex_flag <- (!is.na(pheno_data$`Sex:ch1`)) + (!is.na(pheno_data$`sex:ch1`)) #This code sets a binary 1 if value is not missing and then adds the values of the two columns. I am hoping to only get counts of 1 in this column (means that I can coalesce the two columns)
+
+pheno_data$sample_amount_flag <- (!is.na(pheno_data$`Sample Amount:ch1`)) + (!is.na(pheno_data$`sample amount:ch1`))
+
+pheno_data$organism_flag <- (!is.na(pheno_data$`organism:ch1`)) + (!is.na(pheno_data$`Organism:ch1`))
+
+pheno_data$organ_tissue_flag <- (!is.na(pheno_data$`organ/tissue type:ch1`)) + (!is.na(pheno_data$`Organ/Tissue Type:ch1`))
+
+pheno_data$genetic_variation_flag <- (!is.na(pheno_data$`genetic variation:ch1`)) + (!is.na(pheno_data$`Genetic Variation:ch1`))
+
+pheno_data$ethnicity_flag <- (!is.na(pheno_data$`ethnicity:ch1`)) + (!is.na(pheno_data$`Ethnicity:ch1`))
+
+pheno_data$disease_state_flag <- (!is.na(pheno_data$`disease state:ch1`)) + (!is.na(pheno_data$`Disease State:ch1`))
+
+pheno_data$developmental_flag <- (!is.na(pheno_data$`developmental stage:ch1`)) + (!is.na(pheno_data$`Developmental Stage:ch1`))
+
+pheno_data$cell_type_flag <- (!is.na(pheno_data$`cell type:ch1`)) + (!is.na(pheno_data$`Cell Type:ch1`))
+
+pheno_data$bio_source_flag <- (!is.na(pheno_data$`bio-source name:ch1`)) + (!is.na(pheno_data$`Bio-Source Name:ch1`))
+
+pheno_data$age_flag <- (!is.na(pheno_data$`age:ch1`)) + (!is.na(pheno_data$`Age:ch1`))
+
+flag_cols <- grep("_flag$", colnames(pheno_data), value = TRUE)
+
+lapply(pheno_data[flag_cols], table) #Check the distribution for all the flags. I am hoping to only see counts for values 1. That means I can coalesce all of these duplicate columns into one because I know I am not overwriting any information
+```
+
+
+All flags show that there is no overlapping data. I will coalesce the duplicate rows together.
+
+
+```{r coalesce columns}
+columns_to_coalesce <- grep(":ch1$", colnames(pheno_data), value = TRUE) #Select all columns with the ending ":ch1" 
+column_groups <- split(columns_to_coalesce, tolower(columns_to_coalesce)) #Find and group pairs
+
+pheno_data_temp <- column_groups %>%
+  map(function(x){      #Take the column pairs and map it to a function
+    pheno_data[x] %>%   #Function finds the columns named in the column pair
+      map(trimws) %>%   #Trim white spaces from the ends in columns  
+      purrr::reduce(coalesce)  #Coalesce the two columns into one
+  }) %>%
+  as_tibble()           #Take all the outputs and combine it as a tibble  
+
+glimpse(pheno_data_temp) #Should only contain 12 columns
+
+sum(is.na(pheno_data_temp)) #Check for any missing data to validate
+
+pheno_data_cleaned <- pheno_data %>%
+  dplyr::select(-all_of(columns_to_coalesce), -ends_with("_flag")) %>%
+  bind_cols(pheno_data_temp)
+
+glimpse(pheno_data_cleaned)
+
+```
+
+
+Now that all the columns look fine, another easy thing I need to change is the datatype for age needs to be continuous and not character data.
+
+
+```{r convert age from chr to continuous}
+count(pheno_data_cleaned,`age:ch1`, sort = TRUE) #Frequency table. Also confirms that the age:ch1 column is chr datatype
+
+pheno_data_cleaned$age <- as.numeric(parse_number(pheno_data_cleaned$`age:ch1`))
+
+class(pheno_data_cleaned$age) #confirm correct class
+count(pheno_data_cleaned, age) #make sure the distribution is the same, no sort because I don't want it in descending order of size of group but to be sorted by age
+```
+
+The other variables should also be looked at to makes sure all data is standardized within the variable.
+
+```{r check bio source variable}
+count(pheno_data_cleaned, `bio-source name:ch1`, sort = TRUE) #I want to standardize this even though every row has its own unique value. Sort = TRUE is telling me that no value is repeated
+
+pheno_data_cleaned <- pheno_data_cleaned %>% 
+  mutate(bio_source_name = `bio-source name:ch1` %>%
+                                str_replace_all("_", " ") %>%
+                                str_squish() %>%
+                                str_to_upper())
+count(pheno_data_cleaned, bio_source_name)
+```
+
+
+```{r check cell type variable}
+count(pheno_data_cleaned, `cell type:ch1`, sort = TRUE) #I only need to standardize the capitalization for consistency
+
+pheno_data_cleaned <- pheno_data_cleaned %>% 
+  mutate(cell_type = `cell type:ch1` %>%
+           str_squish() %>%
+           str_to_upper())
+
+count(pheno_data_cleaned, cell_type, sort = TRUE)
+```
+
+Reading more into the study, all samples taken were layer III pyramidal cells and therefore any differences in the cell type column were due to inconsistent meta-data entries. I will therefore drop this variable from the analysis
+
+
+```{r check developmental stage variable}
+count(pheno_data_cleaned, `developmental stage:ch1`) #All good just rename variable. No variation though and will be dropped in model analysis
+
+pheno_data_cleaned$developmental_stage <- pheno_data_cleaned$`developmental stage:ch1`
+```
+
+
+```{r check disease state}
+count(pheno_data_cleaned, `disease state:ch1`) #Standardize the capitalization
+
+pheno_data_cleaned <- pheno_data_cleaned %>%
+  mutate(disease_state = `disease state:ch1` %>%
+           str_squish() %>%
+           str_to_title())
+
+count(pheno_data_cleaned, disease_state)
+```
+
+
+```{r check ethnicity}
+count(pheno_data_cleaned, `ethnicity:ch1`) #Standardize capitalization
+
+pheno_data_cleaned <- pheno_data_cleaned %>%
+  mutate(ethnicity = `ethnicity:ch1` %>%
+           str_squish() %>%
+           str_to_title())
+count(pheno_data_cleaned, ethnicity)
+```
+
+
+```{r check genetic variation}
+count(pheno_data_cleaned, `genetic variation:ch1`) #All good just rename (This could be skipped because we can see that there is no variability in this column, nothing to really analyze, will be dropped in model analysis)
+
+pheno_data_cleaned <- pheno_data_cleaned %>%
+  mutate(genetic_variation = `genetic variation:ch1`)
+
+count(pheno_data_cleaned, genetic_variation)
+```
+
+
+```{r check organ region}
+count(pheno_data_cleaned, `organ region:ch1`) #There is a spelling error and some capitalization standardization would combine 2 of the categories
+
+pheno_data_cleaned <- pheno_data_cleaned %>%
+  mutate(organ_region = `organ region:ch1` %>%
+           str_squish() %>%
+           str_to_title() %>%
+           str_replace_all("Singulate", "Cingulate"))
+
+count(pheno_data_cleaned, organ_region)
+```
+
+
+```{r check organ tissue}
+count(pheno_data_cleaned, `organ/tissue type:ch1`) #Just rename and capitalize (This could be skipped because we can see that there is no variability in this column, will be dropped in model analysis)
+
+pheno_data_cleaned <- pheno_data_cleaned %>%
+  mutate(organ_tissue = `organ/tissue type:ch1` %>%
+           str_squish() %>%
+           str_to_title())
+
+count(pheno_data_cleaned, organ_tissue)
+```
+
+I am going to ignore the organism variable because I know this is a human study.
+Just for a sanity check I will make sure that every row says "human"/
+
+```{r}
+count(pheno_data_cleaned, `organism:ch1`)
+```
+
+```{r check sample amount}
+count(pheno_data_cleaned, `sample amount:ch1`) #looks fine, will just rename
+
+pheno_data_cleaned <- pheno_data_cleaned %>%
+  mutate(sample_amount = `sample amount:ch1` %>%
+           str_squish())
+
+count(pheno_data_cleaned, sample_amount)
+```
+
+
+```{r check sex}
+count(pheno_data_cleaned, `sex:ch1`) #looks fine but will capitalize and rename the variable
+
+pheno_data_cleaned <- pheno_data_cleaned %>%
+  mutate(sex = `sex:ch1` %>%
+           str_squish() %>%
+           str_to_title())
+
+count(pheno_data_cleaned, sex)
+```
+
+
+### Create the final dataset that we will use in analysis
+
+```{r create analytic pheno dataset}
+pheno_data_analysis <- pheno_data_cleaned %>%
+  dplyr::select(geo_accession, disease_state, organ_region, age, sex, ethnicity)
+```
+
+
+I also want to take a look at the expression data. From the NIH Gen Expression Omnibus, this particular study did expression profiling by array. From what I have read online, microarray data is usually transformed into a log2 scale to allow for better analysis.
+
+
+```{r check distribution and transform if needed}
+summary(as.vector(expression_data))
+hist(as.vector(expression_data))   #We can see from both the histogram and from the summary table that our data is very heavily affected by extreme values
+
+expression_data_transformed <- log2(expression_data)  #Apply log2 transformation
+summary(as.vector(expression_data_transformed))
+hist(as.vector(expression_data_transformed))
+```
+
+We can see from the second summary table and the 2nd histogram that the data is in a much more reasonable range and looks approximately normal.
+
+
+## Preliminary Analysis
+
+Now that the data is cleaned, I will do some preliminary plotting to further understand my data.
+
+
+```{r preliminary graphs}
+ggplot(pheno_data_analysis, aes(organ_region, fill = disease_state)) + 
+  geom_bar(position = "dodge") + 
+  theme(axis.text.x = element_text(angle = 85, hjust = 1))
+#This first graph is to see if across organ-region we have a balance between alzheimer's positive and negative samples
+
+ggplot(pheno_data_analysis, aes(age, disease_state)) + geom_boxplot()
+#This graph is to see if there is a obvious trend between age and having alzheimer's
+
+ggplot(pheno_data_analysis, aes(disease_state, fill =sex)) +
+  geom_bar(position = "fill")
+#This graph is to see if there is a balance between male and females for both alzheimer's positive and negative samples
+
+```
+
+
+These results give me a better idea of how I want my limma model to be structured. Before I do the linear modeling, I will first do some PCA analysis to further understand what is driving variation in our expression data.
+
+
+## PCA Analysis
+
+I will use the base r package prcomp to do my PCA.
+
+```{r PCA analysis}
+pheno_data_analysis <- pheno_data_analysis %>%
+  arrange(match(geo_accession, colnames(expression_data_transformed))) 
+#First line up the columns to match between the expression data and our pheno-data
+
+gene_var <- apply(expression_data_transformed, 1, var) #1 means rows. We are calculating the variance for every row. So it is calculating the variance for every probe across our samples. The probes are used to measure how much of the target gene is present. If the variance is very small across our samples, that means that it is a non-important gene. We want to see variance because it coult therefore contribute to the end-result variation (have alzheimers or not)
+
+expression_data_filtered <- expression_data_transformed[
+  gene_var > quantile(gene_var, 0.5),] #Keeps rows in the top 50%tile variance
+
+pca <- prcomp(t(expression_data_filtered), center = TRUE, scale. = FALSE) #I am not scaling the data because I already log2 transformed the data to normalize
+
+var_expression <- round(100 * pca$sdev^2 / sum(pca$sdev^2), 1)
+
+pca_df <- data.frame(pca$x[,1:10], pheno_data_analysis)
+
+scree_df <- data.frame(PC = 1:20, var = var_expression[1:20])
+```
+
+Now I can plot the PCA and scree plots.
+
+```{r plot PCA and scree}
+plot_pca <- function(colour_var, shape_var = NULL, x = "PC1", y = "PC2") {
+  p <- ggplot(pca_df, aes(.data[[x]], .data[[y]], colour = .data[[colour_var]])) +
+    geom_point(size = 2.5, alpha = 0.8) +
+    labs(x = paste0(x, " (", var_expression[as.numeric(sub("PC", "", x))], "%)"),
+         y = paste0(y, " (", var_expression[as.numeric(sub("PC", "", y))], "%)")) +
+    theme_minimal(base_size = 14)
+  if (!is.null(shape_var)) p <- p + aes(shape = .data[[shape_var]])
+  p
+}
+
+#I will look at pc1 vs pc2 and see if any of my phenotype variables are associated with any of these 2 pcs.
+
+plot_pca("disease_state") + 
+  labs(title = "PCA by Disease Status",
+    colour = "Disease Status") +  scale_color_okabe_ito()
+plot_pca("organ_region") +
+  labs(title = "PCA by Brain Region",
+       colour = "Brain Region") + scale_color_okabe_ito()
+plot_pca("sex") +
+  labs(title = "PCA by Sex",
+       colour = "Sex") + scale_color_okabe_ito()
+plot_pca("age") + 
+  labs(title = "PCA by Age",
+       colour = "Age") + scale_color_viridis_c()
+
+ggplot(scree_df, aes(PC, var)) +
+  geom_line() + geom_point() +
+  labs(x = "Principal Component", y = "% Variance Explained")
+```
+
+From these PCA plots, we can see that in general, none of our phenotype variables are lined up with either axis for PC1 or PC2, except for disease_state. In our first PCA plot, we can see that all samples who have alzheimer's disease were grouped near the top of the PCA plot. Normal samples did were spread all over the graph in no clear pattern. 
+
+In order to see if there are any other association for the other PCs and my variables, I will create a heatmap of variance explained by my variables across my PCs.
+
+```{r heatmap of variance}
+library(pheatmap)
+
+vars <- c("disease_state", "organ_region", "sex", "age")
+
+r2 <- sapply(vars, function(v) {
+  sapply(1:10, function(i) {
+    summary(lm(pca$x[, i] ~ pca_df[[v]]))$adj.r.squared
+  })
+})
+rownames(r2) <- paste0("PC", 1:10, " (", var_expression[1:10], "%)")
+
+pheatmap(r2,
+         cluster_rows = FALSE, cluster_cols = FALSE,
+         display_numbers = TRUE, number_format = "%.2f",
+         color = colorRampPalette(c("white", "firebrick"))(100),
+         main = "Variance in each PC explained by metadata")
+```
+
+
+These results confirm what we saw earlier with PC2. Interestingly, organ region (what part of the brain was sampled) seemed to be driving variation for many of our PCs, especially for PC4 and PC6. Age and sex have virtually no affect on our PCs. Even though this is the case, I will still keep these in my model because I expect age and sex to have some affect on gene expression.
+
+
+## Differential Gene-Expression Analysis using Limma
+
+First I need to ensure that my phenotype variables are factor data type.
+
+```{r change disease_state data type}
+pheno_data_analysis$disease_state <- factor(
+  pheno_data_analysis$disease_state,
+  levels = c("Normal", "Alzheimer's Disease")
+)
+
+pheno_data_analysis$sex <- factor(pheno_data_analysis$sex)
+pheno_data_analysis$organ_region <- factor(pheno_data_analysis$organ_region)
+```
+
+As a final sanity check:
+```{r Ensure matching rows/columns}
+stopifnot(
+  ncol(expression_data_filtered) == nrow(pheno_data_analysis)
+) #Make sure that we have the same number of samples
+
+stopifnot(all(colnames(expression_data_filtered) == pheno_data_analysis$geo_accession)) #Make sure the sample Ids match
+```
+
+Now I can create the model design matrix and fit the model.
+
+```{r model design}
+lim_model_design <- model.matrix(
+  ~disease_state + organ_region + sex + age,
+  data = pheno_data_analysis)
+
+colnames(lim_model_design) #We expect to see one missing organ_region listed in this and one sex because R will use one level as the baseline and will not be shown here
+```
+```{r fitting the model}
+fit_raw <- lmFit(as.matrix(expression_data_filtered), lim_model_design)
+
+fit <- eBayes(fit_raw)
+
+results <- topTable(
+  fit,
+  coef = "disease_stateAlzheimer's Disease",
+  number = Inf
+)
+glimpse(results)
+```
+
+
+Now I want to extract only genes with significant results.
+
+
+```{r label significant results and organize}
+results$status <- "Not Significant"
+
+results$status[results$adj.P.Val < 0.05 & results$logFC > 0] <- "Upregulated in Alzheimer's"
+
+results$status[results$adj.P.Val < 0.05 & results$logFC < 0] <- "Downregulated in Alzheimer's"
+```
+
+### Plotting Results
+
+```{r plotting results}
+ggplot(results, aes(logFC, -log10(P.Value), colour = status)) +
+  geom_point(alpha = 0.5, size = 1) + 
+  scale_colour_manual(values = c(
+    "Upregulated in Alzheimer's"="orange",
+    "Downregulated in Alzheimer's"="steelblue",
+    "Not Significant"="grey")) +
+  theme_minimal() +
+  labs(title = "Volcano Plot of Differential Gene Expression",
+       x = "Log2 Fold Change",
+       y = "-Log10 P-Value")
+
+ggplot(results, aes(AveExpr, logFC, colour = adj.P.Val < 0.05)) + 
+  geom_point(alpha = 0.5, size = 1) + 
+  scale_colour_manual(
+    values = c("TRUE" = "orange", "FALSE" = "grey"),
+    name = "FDR < 0.05"
+  ) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  theme_minimal() + 
+  labs(title = "MA PLot of Differential Gene Expression",
+       x = "Average Expression",
+       y = "Log2 Fold Change"
+       )
+```
+
+
+I can also create heatmaps to better understand which genes are driving variation.
+
+
+```{r heatmaps}
+control_probes <- feature_data$ID[which(feature_data$SPOT_ID == "--Control")] #Identify control probes
+
+expression_data_filtered <- expression_data_filtered[
+  !rownames(expression_data_filtered) %in% control_probes,
+  ] #Remove control probes from the expression_data
+
+gene_variances <- apply(
+  expression_data_filtered,
+  1,
+  var,
+  na.rm = TRUE
+)
+
+top_variable_genes <- names(
+  sort(gene_variances, decreasing = TRUE)[1:50]
+) #Take the top 50 most variable genes
+
+gene_labels <- feature_data$`Gene Symbol`[
+  match(top_variable_genes, feature_data$ID)
+  ] #Match the Probe ID to the gene symbol (tells use what each probe is reading for)
+
+heatmap_matrix <- expression_data_filtered[top_variable_genes,]
+#Create a heatmap matrix that extracts the top variable gene rows
+
+rownames(heatmap_matrix) <- gene_labels
+#Change the probe ids to the gene labels
+
+
+
+annotation_colors <- list(
+  Disease = c(
+    "Normal" = "#0072B2",
+    "Alzheimer's Disease" = "#D55E00"
+  ),
+  Region = c(
+    "Entorhinal Cortex" = "#E69F00",
+    "Hippocampus" = "#56B4E9",
+    "Medial Temporal Gyrus" = "#009E73",
+    "Posterior Cingulate" = "#F0E442",
+    "Primary Visual Cortex" = "#CC79A7",
+    "Superior Frontal Gyrus" = "#000000"
+  ),
+  Sex = c(
+    "Female" = "#CC79A7",
+    "Male" = "#56B4E9"
+  )
+)#I cannot use a ggplot object with pheatmap so I am manually defining the okabeito color scale. I took the color codes directly from the okabeito github page
+
+annot <- data.frame(
+  Disease = pheno_data_analysis$disease_state,
+  Region  = pheno_data_analysis$organ_region,
+  Sex     = pheno_data_analysis$sex,
+  row.names = pheno_data_analysis$geo_accession
+) #Add phenotype variables into a dataframe so R can show these categories into our heatmap
+
+pheatmap(
+  heatmap_matrix,
+  scale = "row",
+  annotation_col = annot,
+  annotation_colors = annotation_colors,
+  fontsize = 7,
+  fontsize_row = 4,
+  show_rownames = TRUE,
+  show_colnames = FALSE,
+  clustering_distance_cols = "correlation",
+  clustering_distance_rows = "correlation",
+  clustering_method = "complete",
+  main = "Top 50 Most Variable Genes",
+  legend_breaks = c(-2, 0, 2),
+  legend_labels = c("-2", "0", "2")
+)
+
+top_sig_genes <- rownames(results)[order(results$adj.P.Val)] #Take the ids from the results dataframe and order by size of p-value
+
+top_sig_genes <- top_sig_genes[!top_sig_genes %in% control_probes][1:50]
+#Remove all the probes that are controls and then take the top 50
+
+heatmap_matrix2 <- expression_data_filtered[top_sig_genes,]
+
+gene_labels2 <- feature_data$`Gene Symbol`[
+  match(top_sig_genes, feature_data$ID)
+]
+
+rownames(heatmap_matrix2) <- gene_labels2
+
+pheatmap(
+  heatmap_matrix2,
+  scale = "row",
+  annotation_col = annot,
+  annotation_colors = annotation_colors,
+  fontsize = 7,
+  fontsize_row = 4,
+  show_rownames = TRUE,
+  show_colnames = FALSE,
+  clustering_distance_cols = "correlation",
+  clustering_distance_rows = "correlation",
+  clustering_method = "complete",
+  main = "Top 50 Differentially Expressed Genes",
+  legend_breaks = c(-2, 0, 2),
+  legend_labels = c("-2", "0", "2")
+)
+```
+
+### Analysis of Top 50 Most Variable Genes
+
+The first heatmap shows the most variable probes across all 161 samples, not the statistical association of each probe with disease_status. As expected, there appears to be a strong sex-associated pattern in the heatmap. The rows labelled with XIST are probes that are measuring expression for X-Inactive Specific Transcripts which we would expect to be expressed in females. We can see that pattern in the heatmap. We also have several male-associated genes near the bottom of the heatmap, from rows NCRNA00185 ~ RPS4Y1, where we can see the opposite pattern that we see in the rows labelled with XIST.
+
+Disease status does not appear to create any clear patterns in gene expression. None of the clusters appear to strictly contain only samples with Alzheimer's or non-diseased tissue. 
+
+Brain region may also contribute to some of the expression variability, but there are no clear patterns.
+
+### Analysis of Top 50 Differentially Expressed Genes
+
+This heatmap is showing the top 50 genes based on their association with disease status from our linear model. Our model adjusts for brain region, age, and sex, some of which we could see caused variation in genes from our previous heatmap.
+
+This heatmap shows a more noticable pattern associated with disease status. There is a clear clustering of the data where we see that the majority of the genes labeled SST to NRXN3 are associated are generally up-regulated in normal tissue and vice versa for the genes labelled above. However, there are still a mix of Alzheimer's disease samples and normal samples in each half that we see created by the clustering. This suggests that there are no perfectly distinguishable expression profiles between Alzheimer's and normal samples.
+
+Another thing to note is that some genes seem to be upregulated in Alzheimer's samples and downregulated in normal samples. The pattern is not very consistent though, which can be seen by looking at the top left and bottom right quadrants where we don't see blue dominating the space like we see red and yellow for the top right and bottom left quadrants.
+
+Some probes did not have a provided gene symbol in the study annotation dataset (feature_data) and therefore could not be labeled. This can be clearly seen in the 2nd heatmap. These probes were kept in the analysis because their expression measurements contributed to the selection of highly variable and differentially expressed probes (genes). The absence of a gene label reflects this incomplete annotation.
+
+### Conclusion
+
+Overall, the two heatmaps illustrate 2 different aspects gene-expression variability. The first heatmap showed that there was plenty of variability across the samples, with sex-associated genes creating particularly noticeable patterns. The 2nd heatmap showed that there were different expression patterns associated with having Alzheimer's and not having Alzheimer's. However, neither heatmap showed perfect or complete separation of gene-expression profiles suggesting that the gene expression profiles we observed were influenced by multiple factors beyond disease status. A potential next step would be to group by brain region and re-analyze the data to see if there are any expression patterns that vary across the different regions or to explore the biological functions of the identified genes to try to understand the underlying biology. 
+
+
+
+
+
+
+
+
+
+
+
